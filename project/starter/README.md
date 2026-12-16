@@ -62,7 +62,7 @@ Your tasks:
 
 ### Prerequisites
 
-- Node.js 18+
+- Node.js 20.19+, 22.13+ or 24+ (the Vite/Vitest toolchain used by the tests requires these)
 - Anthropic API access (provided in Vocareum workspace) or [your own API key](https://console.anthropic.com/)
 - [GitHub Personal Access Token](https://github.com/settings/tokens) (recommended - scopes: `repo`, `read:org`)
 
@@ -162,6 +162,29 @@ npm test -- orchestrator.test.ts
 npm test -- --watch
 ```
 
+## Vocareum Environment: SDK Configuration
+
+When running in the Vocareum workspace (a containerized environment), you **must** pass the `env` option to `query()` calls to ensure the spawned processes can find Node.js. Use the provided helper:
+
+```typescript
+import { query } from "@anthropic-ai/claude-agent-sdk";
+import { buildSdkEnv } from "./utils/sdk-env.js";
+
+for await (const message of query({
+  prompt: generateMessages(userPrompt),
+  options: {
+    model: process.env.ANTHROPIC_MODEL,
+    allowedTools: ["Task"],
+    agents: subagents,
+    env: buildSdkEnv(),  // Required in Vocareum
+  },
+})) {
+  // handle messages
+}
+```
+
+**Why is this needed?** The Claude Agent SDK spawns child processes that need access to the `PATH` environment variable. In containerized environments, this isn't always inherited automatically, causing "spawn node ENOENT" errors.
+
 ## Key Technologies
 
 - **Claude Agent SDK** - Multi-agent orchestration framework
@@ -190,3 +213,44 @@ Your implementation is complete when:
 - [Zod Documentation](https://zod.dev/)
 
 Good luck!
+
+## Implementation Notes
+
+### What runs where
+- `src/main.ts` parses `<owner> <repo> <pr-number>`, validates the environment, runs the review, and writes
+  `reports/<owner>_<repo>_<pr>.{json,md,html}`.
+- `src/orchestrator.ts` runs one SDK `query()` per PR. The orchestrator fetches the PR with the GitHub MCP tools,
+  calls `Task` for each of the three subagents on each file, and returns a `ReviewReport` as structured output
+  (`outputFormat` built with `zod-to-json-schema`).
+- The result is validated with `ReviewReportSchema.safeParse`. The system recomputes the summary totals and
+  the metadata itself, so those numbers do not depend on the model.
+- A subagent that fails is kept in the report with `ANALYSIS FAILED: ...` and is left out of the overall score.
+
+### Safety
+- Only read-only tools are allowed. `Bash`, `Write`, `Edit` and the web tools are in `disallowedTools`, and
+  permission mode is the default, so unlisted tools are denied.
+- Secrets are read only from the environment. Error messages never print key values.
+
+### Rate limiting and retries
+- `RateLimiter` (60 second sliding window, `maxConcurrent`) gates each review run. It does not see the
+  subagent calls made inside the SDK process, so it limits runs rather than individual API requests.
+- `withRetry` (exponential backoff with jitter) and `withTimeout` (`Promise.race`) wrap each run.
+  Schema failures are not retried, because the same output would fail again.
+
+### Limitations
+- ESLint MCP lints files on local disk. PR files come from GitHub, so the ESLint tool only runs when the same
+  path exists under `PROJECT_ROOT`. Otherwise the code-quality analyzer skips linting.
+- Line numbers come from the model reading the head version of each file. The report-check step compares them
+  with the real PR files.
+
+## Tests
+
+```bash
+npm test                              # unit tests and mocked orchestrator tests (no API calls)
+RUN_LIVE=1 npm test -- orchestrator   # adds the live test against octocat/Hello-World PR 1 (uses API and GitHub)
+```
+
+## Reports
+
+Reports for the course PRs are written to `reports/`. Each run produces the three formats for one PR.
+Do not edit them by hand. Re-run the PR to change them.
