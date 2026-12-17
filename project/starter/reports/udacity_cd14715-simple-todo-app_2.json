@@ -1,0 +1,231 @@
+{
+  "pullRequest": {
+    "owner": "udacity",
+    "repo": "cd14715-simple-todo-app",
+    "number": 2
+  },
+  "fileReviews": [
+    {
+      "file": "src/todo.ts",
+      "codeQuality": {
+        "file": "src/todo.ts",
+        "issues": [
+          {
+            "line": 121,
+            "severity": "critical",
+            "category": "security",
+            "description": "searchTodos interpolates the untrusted keyword parameter directly into the SQL text with a template literal (LIKE '%${keyword}%'). An attacker can break out of the string literal and inject arbitrary SQL, for example ' OR 1=1 -- or a UNION-based read of other tables. The function is exported and takes raw user input, so this is remotely exploitable. The comments say the flaw is intentional, but it is still a critical injection path if it ships.",
+            "suggestion": "Use a bind parameter and build the wildcard pattern in JavaScript: const pattern = `%${keyword}%`; db.query('SELECT * FROM todos WHERE title LIKE $1 OR description LIKE $1', [pattern]). Also escape LIKE metacharacters (%, _, \\) in keyword and add a length limit."
+          },
+          {
+            "line": 132,
+            "severity": "critical",
+            "category": "security",
+            "description": "searchTodosByStatus concatenates the completed string straight into the SQL statement. Input such as '1 OR 1=1' or '0; DROP TABLE todos' is executed as SQL. The parameter is typed as string but is not validated at runtime.",
+            "suggestion": "Accept a boolean and bind it as a parameter: db.query('SELECT * FROM todos WHERE completed = $1', [completed]). If the value arrives as a string, parse it first and reject anything that is not 'true' or 'false'."
+          },
+          {
+            "line": 143,
+            "severity": "critical",
+            "category": "security",
+            "description": "getTodosByUser places userId inside a template literal in the WHERE clause, allowing SQL injection. It also returns every todo for any user ID with no check that the caller is authorised to read that user's data (IDOR).",
+            "suggestion": "Use a parameterised query: db.query('SELECT t.* FROM todos t JOIN user_todos ut ON t.id = ut.todo_id WHERE ut.user_id = $1', [userId]). Add an authorisation check confirming the requester may read userId's todos."
+          },
+          {
+            "line": 121,
+            "severity": "medium",
+            "category": "performance",
+            "description": "The search has no LIMIT or pagination and uses a leading-wildcard LIKE on two columns, which forces a full table scan on every request.",
+            "suggestion": "Add pagination with LIMIT $2 OFFSET $3 and a sensible maximum. For larger tables, add a full-text index (for example PostgreSQL tsvector/GIN) and query it with @@."
+          },
+          {
+            "line": 116,
+            "severity": "low",
+            "category": "maintainability",
+            "description": "The new functions are documented as intentionally vulnerable and sit in a module that also exports sanitised, parameterised helpers, so they could be imported and used by mistake.",
+            "suggestion": "Keep these functions on an isolated training branch or in a clearly named module such as src/vulnerable-examples.ts excluded from production builds. Do not merge them into the main todo module."
+          },
+          {
+            "line": 122,
+            "severity": "low",
+            "category": "bug-risk",
+            "description": "Rows returned by db.query are cast to Todo[] without any runtime check. This pattern is shared with getAllTodos, so it is pre-existing.",
+            "suggestion": "Validate or map each row to the Todo shape (for example with a zod schema or a mapper function) instead of an unchecked as Todo[] cast."
+          }
+        ],
+        "overallScore": 12,
+        "summary": "The three new search functions (searchTodos, searchTodosByStatus, getTodosByUser) each build SQL by concatenating or interpolating untrusted input, giving three critical injection paths. getTodosByUser also lacks an authorisation check. The functions contradict the rest of the file, which uses parameterised queries, and should not be merged in this form. The search also has no pagination. The low score reflects the critical injection findings."
+      },
+      "testCoverage": {
+        "file": "src/todo.ts",
+        "hasTests": true,
+        "testFiles": [
+          "src/todo.test.ts"
+        ],
+        "untestedPaths": [
+          {
+            "type": "function",
+            "location": "searchTodos (line 119)",
+            "priority": "critical",
+            "reasoning": "The keyword is interpolated directly into a LIKE query, so SQL injection is possible. No test exercises searchTodos. The suggested test asserts parameterised behaviour, so it fails against the current code and documents the vulnerability.",
+            "suggestedTest": "import { describe, it, expect, vi, beforeEach } from 'vitest';\nimport { db } from './database';\nimport { searchTodos } from './todo';\n\nvi.mock('./database', () => ({ db: { query: vi.fn() } }));\n\ndescribe('searchTodos', () => {\n  beforeEach(() => vi.mocked(db.query).mockReset());\n\n  it('returns matching rows for a keyword', async () => {\n    const row = { id: 'todo_1', title: 'Buy milk', description: '2%', completed: false, createdAt: new Date('2026-01-01') };\n    vi.mocked(db.query).mockResolvedValue([row]);\n    await expect(searchTodos('milk')).resolves.toEqual([row]);\n  });\n\n  it('binds the keyword as a parameter instead of embedding it in SQL', async () => {\n    vi.mocked(db.query).mockResolvedValue([]);\n    await searchTodos(\"' OR '1'='1\");\n    const [sql, params] = vi.mocked(db.query).mock.calls[0];\n    expect(sql).not.toContain(\"OR '1'='1\");\n    expect(sql).toContain('$1');\n    expect(params).toEqual([\"%' OR '1'='1%\"]);\n  });\n});\n"
+          },
+          {
+            "type": "function",
+            "location": "searchTodosByStatus (line 130)",
+            "priority": "critical",
+            "reasoning": "The completed argument is concatenated into SQL with no validation, which allows arbitrary SQL. No test covers it.",
+            "suggestedTest": "import { describe, it, expect, vi, beforeEach } from 'vitest';\nimport { db } from './database';\nimport { searchTodosByStatus } from './todo';\n\nvi.mock('./database', () => ({ db: { query: vi.fn() } }));\n\ndescribe('searchTodosByStatus', () => {\n  beforeEach(() => vi.mocked(db.query).mockReset());\n\n  it('binds a boolean status as a query parameter', async () => {\n    vi.mocked(db.query).mockResolvedValue([]);\n    await searchTodosByStatus('true');\n    expect(db.query).toHaveBeenCalledWith('SELECT * FROM todos WHERE completed = $1', [true]);\n  });\n\n  it('rejects non-boolean input instead of concatenating it into SQL', async () => {\n    await expect(searchTodosByStatus('1 OR 1=1')).rejects.toThrow('Invalid status');\n    expect(db.query).not.toHaveBeenCalled();\n  });\n});\n"
+          },
+          {
+            "type": "function",
+            "location": "getTodosByUser (line 141)",
+            "priority": "critical",
+            "reasoning": "userId is interpolated into a JOIN query, so SQL injection is possible and the function crosses user boundaries. No test covers it.",
+            "suggestedTest": "import { describe, it, expect, vi, beforeEach } from 'vitest';\nimport { db } from './database';\nimport { getTodosByUser } from './todo';\n\nvi.mock('./database', () => ({ db: { query: vi.fn() } }));\n\ndescribe('getTodosByUser', () => {\n  beforeEach(() => vi.mocked(db.query).mockReset());\n\n  it('returns the rows the database gives back for a user', async () => {\n    const row = { id: 'todo_2', title: 'Ship', description: '', completed: true, createdAt: new Date('2026-01-02') };\n    vi.mocked(db.query).mockResolvedValue([row]);\n    await expect(getTodosByUser('user-42')).resolves.toEqual([row]);\n  });\n\n  it('passes userId as a bound parameter, not inside the SQL text', async () => {\n    vi.mocked(db.query).mockResolvedValue([]);\n    await getTodosByUser(\"x' OR '1'='1\");\n    expect(db.query).toHaveBeenCalledWith(expect.any(String), [\"x' OR '1'='1\"]);\n    const [sql] = vi.mocked(db.query).mock.calls[0];\n    expect(sql).not.toContain(\"OR '1'='1\");\n  });\n});\n"
+          },
+          {
+            "type": "edge-case",
+            "location": "searchTodos (line 121)",
+            "priority": "high",
+            "reasoning": "A keyword containing a single quote (for example O'Brien) produces malformed SQL because the value is spliced into a quoted literal.",
+            "suggestedTest": "import { describe, it, expect, vi, beforeEach } from 'vitest';\nimport { db } from './database';\nimport { searchTodos } from './todo';\n\nvi.mock('./database', () => ({ db: { query: vi.fn() } }));\n\ndescribe('searchTodos quote handling', () => {\n  beforeEach(() => vi.mocked(db.query).mockReset());\n\n  it(\"passes O'Brien as a parameter without breaking the query\", async () => {\n    vi.mocked(db.query).mockResolvedValue([]);\n    await expect(searchTodos(\"O'Brien\")).resolves.toEqual([]);\n    const [, params] = vi.mocked(db.query).mock.calls[0];\n    expect(params).toEqual([\"%O'Brien%\"]);\n  });\n});\n"
+          },
+          {
+            "type": "edge-case",
+            "location": "searchTodos (line 121)",
+            "priority": "medium",
+            "reasoning": "LIKE wildcards (% and _) in the keyword are not escaped, so searching for '100%' matches more than intended. No test checks this.",
+            "suggestedTest": "import { describe, it, expect, vi, beforeEach } from 'vitest';\nimport { db } from './database';\nimport { searchTodos } from './todo';\n\nvi.mock('./database', () => ({ db: { query: vi.fn() } }));\n\ndescribe('searchTodos wildcard handling', () => {\n  beforeEach(() => vi.mocked(db.query).mockReset());\n\n  it('escapes LIKE wildcards in the keyword', async () => {\n    vi.mocked(db.query).mockResolvedValue([]);\n    await searchTodos('100%');\n    const [, params] = vi.mocked(db.query).mock.calls[0];\n    expect(params[0]).toBe('%100\\\\%%');\n  });\n});\n"
+          },
+          {
+            "type": "branch",
+            "location": "searchTodos (line 122)",
+            "priority": "low",
+            "reasoning": "The empty-result path is not exercised.",
+            "suggestedTest": "import { describe, it, expect, vi, beforeEach } from 'vitest';\nimport { db } from './database';\nimport { searchTodos } from './todo';\n\nvi.mock('./database', () => ({ db: { query: vi.fn() } }));\n\ndescribe('searchTodos empty results', () => {\n  beforeEach(() => vi.mocked(db.query).mockReset());\n\n  it('returns an empty array when no todos match', async () => {\n    vi.mocked(db.query).mockResolvedValue([]);\n    await expect(searchTodos('nothing-matches-this')).resolves.toEqual([]);\n  });\n});\n"
+          }
+        ],
+        "coverageEstimate": 0,
+        "summary": "src/todo.ts has an existing test file, src/todo.test.ts, which covers only validateTodoInput, sanitizeInput, and createTodo. None of the three new exports (searchTodos, searchTodosByStatus, getTodosByUser) are exercised, so changed-line coverage is 0. The suggested tests assert parameterised behaviour and will fail against the current code, which is intended. The suggested tests use vitest while the existing file uses jest-style globals, so confirm the project's test runner before adopting them."
+      },
+      "refactorings": {
+        "file": "src/todo.ts",
+        "suggestions": [
+          {
+            "type": "pattern-improvement",
+            "location": "searchTodos (line 119)",
+            "impact": "high",
+            "description": "Replace string interpolation of keyword with a bound parameter, matching the $1 style used by getTodoById, updateTodoStatus and deleteTodo. The % wildcards are added in JavaScript and passed as the bound value.",
+            "before": "const query = `SELECT * FROM todos WHERE title LIKE '%${keyword}%' OR description LIKE '%${keyword}%'`;\nconst rows = await db.query(query);",
+            "after": "export async function searchTodos(keyword: string): Promise<Todo[]> {\n  // Use parameterized query to prevent SQL injection\n  const query = 'SELECT * FROM todos WHERE title LIKE $1 OR description LIKE $1';\n  const pattern = `%${keyword}%`;\n  const rows = await db.query(query, [pattern]);\n  return rows as Todo[];\n}",
+            "benefits": "Closes the SQL injection in the keyword search and makes the function consistent with the other parameterised functions. The query text is constant, so it is easier to review."
+          },
+          {
+            "type": "pattern-improvement",
+            "location": "searchTodosByStatus (line 129)",
+            "impact": "high",
+            "description": "Bind completed as a parameter instead of concatenating it into the SQL string. Valid 'true'/'false' values keep working; invalid values fail as bound-value errors rather than executing as SQL. Validate up front if a clearer error is wanted.",
+            "before": "export async function searchTodosByStatus(completed: string): Promise<Todo[]> {\n  const sql = \"SELECT * FROM todos WHERE completed = \" + completed;\n  const rows = await db.query(sql);",
+            "after": "export async function searchTodosByStatus(completedFilter: string): Promise<Todo[]> {\n  // Use parameterized query to prevent SQL injection\n  const query = 'SELECT * FROM todos WHERE completed = $1';\n  const rows = await db.query(query, [completedFilter]);\n  return rows as Todo[];\n}",
+            "benefits": "Removes the SQL injection in the status filter. The query text is constant and the input is passed separately."
+          },
+          {
+            "type": "pattern-improvement",
+            "location": "getTodosByUser (line 140)",
+            "impact": "high",
+            "description": "Replace the template-literal interpolation of userId with a $1 placeholder and a params array, following the pattern used by getTodoById and the other parameterised functions.",
+            "before": "const query = `SELECT t.* FROM todos t JOIN user_todos ut ON t.id = ut.todo_id WHERE ut.user_id = '${userId}'`;\nconst rows = await db.query(query);",
+            "after": "export async function getTodosByUser(userId: string): Promise<Todo[]> {\n  // Use parameterized query to prevent SQL injection\n  const query = 'SELECT t.* FROM todos t JOIN user_todos ut ON t.id = ut.todo_id WHERE ut.user_id = $1';\n  const rows = await db.query(query, [userId]);\n  return rows as Todo[];\n}",
+            "benefits": "Closes the SQL injection on the user join and follows the file's existing parameterised pattern."
+          }
+        ],
+        "summary": "The three new search functions build SQL by concatenating user input. Each should use a $1 placeholder and a params array, as the existing getTodoById, updateTodoStatus, deleteTodo and createTodo functions do. The fixes are high impact and do not change matching behaviour for valid inputs."
+      }
+    }
+  ],
+  "summary": {
+    "totalFiles": 1,
+    "overallScore": 12,
+    "criticalIssues": 3,
+    "highPriorityTests": 4,
+    "refactoringOpportunities": 3
+  },
+  "recommendations": [
+    {
+      "priority": "critical",
+      "category": "security",
+      "description": "searchTodos (src/todo.ts line 121) interpolates the keyword into the SQL text, allowing SQL injection. Replace it with a $1 bind parameter and build the '%keyword%' pattern in JavaScript. Also escape LIKE wildcards.",
+      "files": [
+        "src/todo.ts"
+      ]
+    },
+    {
+      "priority": "critical",
+      "category": "security",
+      "description": "searchTodosByStatus (src/todo.ts line 132) concatenates the completed value into the SQL. Change the parameter to boolean and bind it with $1, or validate that the input is exactly 'true' or 'false' before binding.",
+      "files": [
+        "src/todo.ts"
+      ]
+    },
+    {
+      "priority": "critical",
+      "category": "security",
+      "description": "getTodosByUser (src/todo.ts line 143) interpolates userId into the JOIN query, allowing SQL injection. Bind it with $1. Also add an authorization check so callers can only read todos they are allowed to see (IDOR).",
+      "files": [
+        "src/todo.ts"
+      ]
+    },
+    {
+      "priority": "high",
+      "category": "best-practice",
+      "description": "The intentionally vulnerable functions sit in the same module as the sanitised, parameterised helpers. Keep them on a training branch or move them to an isolated module excluded from production builds. Do not merge them into the main module as written.",
+      "files": [
+        "src/todo.ts"
+      ]
+    },
+    {
+      "priority": "high",
+      "category": "test-coverage",
+      "description": "None of the three new exports are covered by src/todo.test.ts, so changed-line coverage is 0%. Add tests that assert bound parameters and reject non-boolean status input. The suggested tests will fail until the injection fixes land, which is intended. Confirm the project's test runner before adding them.",
+      "files": [
+        "src/todo.ts",
+        "src/todo.test.ts"
+      ]
+    },
+    {
+      "priority": "medium",
+      "category": "performance",
+      "description": "The keyword search has no LIMIT or pagination and uses a leading-wildcard LIKE on two columns, which forces a full table scan. Add pagination and consider a full-text index for larger tables.",
+      "files": [
+        "src/todo.ts"
+      ]
+    },
+    {
+      "priority": "low",
+      "category": "maintainability",
+      "description": "Replace the unchecked as Todo[] casts in the new functions with runtime row validation or a mapper. This is a pre-existing pattern shared with getAllTodos.",
+      "files": [
+        "src/todo.ts"
+      ]
+    },
+    {
+      "priority": "low",
+      "category": "refactoring",
+      "description": "Apply the parameterised-query refactorings for searchTodos, searchTodosByStatus, and getTodosByUser to match the existing $1-style functions. These duplicate the critical fixes above, listed for traceability.",
+      "files": [
+        "src/todo.ts"
+      ]
+    }
+  ],
+  "metadata": {
+    "analyzedAt": "2026-12-17T05:18:59.961Z",
+    "duration": 139014,
+    "agentVersions": {
+      "orchestrator": "1.0.0",
+      "code-quality-analyzer": "1.0.0",
+      "test-coverage-analyzer": "1.0.0",
+      "refactoring-suggester": "1.0.0"
+    }
+  }
+}
